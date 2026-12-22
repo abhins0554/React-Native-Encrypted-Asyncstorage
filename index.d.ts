@@ -1,10 +1,31 @@
 export type EncryptedStorageType = "text" | "object";
 
-/** `v2` uses PBKDF2 + AES-CBC + HMAC (recommended for new data). `legacy` keeps the original CryptoJS format. */
-export type EncryptedStorageFormat = "legacy" | "v2";
+/**
+ * Storage encryption envelope format:
+ * - `"v3"` (recommended): PBKDF2-SHA256 (512-bit derived key split into separate AES & HMAC keys), AES-256-CBC, HMAC-SHA256 over version/iterations/salt/IV/ciphertext, optional encrypted TTL.
+ * - `"v2"`: PBKDF2-SHA256 (100k iterations), AES-256-CBC, HMAC-SHA256 over IV + ciphertext.
+ * - `"legacy"` (default for backward compatibility): original CryptoJS OpenSSL-style AES passphrase format.
+ */
+export type EncryptedStorageFormat = "legacy" | "v2" | "v3";
 
 export type EncryptedStorageSetOptions = {
   storageFormat?: EncryptedStorageFormat;
+  /** PBKDF2 iteration count for `"v3"` (integer between 10,000 and 1,000,000). Defaults to 100,000. */
+  iterations?: number;
+  /** Optional time-to-live in milliseconds for `"v3"`. Expired entries are removed and return `null` on read. */
+  ttlMs?: number;
+};
+
+export type EncryptedStorageSetEntry = {
+  type: EncryptedStorageType;
+  key: string;
+  data: unknown;
+  options?: EncryptedStorageSetOptions;
+};
+
+export type EncryptedStorageGetEntry = {
+  type: EncryptedStorageType;
+  key: string;
 };
 
 export function Set_Encrypted_AsyncStorage(
@@ -34,3 +55,43 @@ export function Get_Encrypted_AsyncStorage(
 ): Promise<string | unknown | null | undefined>;
 
 export function Remove_Encrypted_AsyncStorage(key: string): Promise<void>;
+
+export function Has_Encrypted_AsyncStorage(key: string): Promise<boolean>;
+
+export function Get_Encrypted_Storage_Format(
+  key: string
+): Promise<EncryptedStorageFormat | null>;
+
+export function Get_All_Encrypted_Keys(): Promise<string[]>;
+
+export function Set_Multiple_Encrypted_AsyncStorage(
+  entries: EncryptedStorageSetEntry[],
+  encryptionKey: string,
+  options?: EncryptedStorageSetOptions
+): Promise<boolean>;
+
+export function Get_Multiple_Encrypted_AsyncStorage(
+  entries: EncryptedStorageGetEntry[],
+  encryptionKey: string
+): Promise<Record<string, string | unknown | null | undefined>>;
+
+export function Remove_Multiple_Encrypted_AsyncStorage(
+  keys: string[]
+): Promise<void>;
+
+export function Migrate_Encrypted_AsyncStorage(
+  type: EncryptedStorageType,
+  key: string,
+  encryptionKey: string,
+  options?: EncryptedStorageSetOptions
+): Promise<boolean>;
+
+export function Rotate_Encrypted_AsyncStorage_Key(
+  type: EncryptedStorageType,
+  key: string,
+  oldEncryptionKey: string,
+  newEncryptionKey: string,
+  options?: EncryptedStorageSetOptions
+): Promise<boolean>;
+
+export function Clear_Encrypted_AsyncStorage(): Promise<void>;

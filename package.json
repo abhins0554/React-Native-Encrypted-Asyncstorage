@@ -1,7 +1,7 @@
 {
   "name": "react-native-encrypted-asyncstorage",
-  "version": "2.4.0",
-  "description": "AES-encrypted values on top of AsyncStorage for React Native (JavaScript layer).",
+  "version": "2.5.0",
+  "description": "Encrypted AsyncStorage for React Native — AES-256-CBC, PBKDF2-SHA256, and HMAC-SHA256 (Encrypt-then-MAC) with TTL expiration, key rotation, batch operations, and TypeScript support.",
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
@@ -23,14 +23,27 @@
   },
   "keywords": [
     "react-native",
+    "async-storage",
+    "react-native-async-storage",
+    "encrypted-async-storage",
+    "encrypted-storage",
+    "secure-storage",
+    "encryption",
+    "aes",
+    "aes-256",
+    "pbkdf2",
+    "hmac",
+    "hmac-sha256",
+    "encrypt-then-mac",
+    "key-rotation",
+    "ttl",
     "redux",
-    "AsyncStorage",
-    "encrypted",
-    "AES",
-    "secure",
-    "storage",
+    "redux-persist",
+    "typescript",
+    "expo",
+    "crypto-js",
     "android",
-    "iOS"
+    "ios"
   ],
   "author": "Abhishek Tripathi",
   "license": "MIT",
@@ -39,14 +52,18 @@
     "react-native": ">=0.60.0"
   },
   "dependencies": {
-    "@react-native-async-storage/async-storage": "^3.0.2",
+    "@react-native-async-storage/async-storage": "^3.2.1",
     "crypto-js": "^4.2.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.0",
-    "@babel/preset-env": "^7.29.2",
-    "babel-jest": "^30.3.0",
-    "jest": "^30.3.0"
+    "@babel/core": "^7.29.21",
+    "@babel/preset-env": "^7.29.20",
+    "babel-jest": "^30.5.2",
+    "jest": "^30.5.2"
+  },
+  "overrides": {
+    "glob": "^15.0.9",
+    "minimatch": "^11.0.21"
   },
   "homepage": "https://github.com/abhins0554/React-Native-Encrypted-Asyncstorage#readme",
   "repository": {
