@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.6.0
+
+- **Migrated off deprecated `crypto-js` to `@noble/ciphers` & `@noble/hashes`**:
+  - Zero deprecation warnings on `npm install`, zero transitive crypto dependencies, audited pure-JS cryptography.
+  - Added pure-JS UTF-8 and strict Base64 helpers (no `Buffer`, `atob`, `btoa`, or `TextEncoder` polyfills needed on older Hermes/JSC runtimes).
+  - Kept **100% backward compatibility** with `legacy` (`Salted__` + OpenSSL MD5 `EVP_BytesToKey` + AES-256-CBC), `v2` (`ENC2$`), and `v3` (`ENC3$`) — verified with static `crypto-js@4.2.0` cross-library test vectors.
+- **New Format `storageFormat: "v4"` (`ENC4$`, recommended)**:
+  - PBKDF2-SHA256 + **AES-256-GCM** AEAD (12-byte random nonce, 16-byte authentication tag), with AAD binding version, iterations, salt, and nonce, configurable `iterations` (`10,000–1,000,000`), and optional encrypted `ttlMs` expiration.
+  - Passing `ttlMs` or `iterations` without `storageFormat` now auto-selects `"v4"`; `Migrate_Encrypted_AsyncStorage` defaults to `"v4"`.
+- **Docs, Recipes, Trust & SEO**:
+  - Added comparison table vs plain `AsyncStorage`, `expo-secure-store`, `react-native-keychain`, and `react-native-mmkv`.
+  - Added drop-in integration recipes for **Zustand `persist`**, **Redux Persist**, **Expo SecureStore master key**, and **TanStack Query**.
+  - Added `SECURITY.md`, `CONTRIBUTING.md`, `.github/dependabot.yml`, `sideEffects: false`, expanded keywords/description, and unpacked-size badge.
+  - Updated CI workflow to run a Node `20.x` / `22.x` matrix with coverage reporting.
+
 ## 2.5.0
 
 - **Security & Dependencies**:

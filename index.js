@@ -1,27 +1,54 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import CryptoJS from "crypto-js";
+import { cbc, gcm } from "@noble/ciphers/aes.js";
+import { concatBytes, equalBytes, randomBytes } from "@noble/ciphers/utils.js";
+import { hmac } from "@noble/hashes/hmac.js";
+import { md5 } from "@noble/hashes/legacy.js";
+import { pbkdf2 } from "@noble/hashes/pbkdf2.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 
 const VALID_TYPES = new Set(["text", "object"]);
-const VALID_FORMATS = new Set(["legacy", "v2", "v3"]);
+const VALID_FORMATS = new Set(["legacy", "v2", "v3", "v4"]);
 
 const V2_PREFIX = "ENC2$";
 const V3_PREFIX = "ENC3$";
+const V4_PREFIX = "ENC4$";
 
 const DEFAULT_ITERATIONS = 100000;
 const MIN_ITERATIONS = 10000;
 const MAX_ITERATIONS = 1000000;
 
 const SALT_BYTES = 16;
-const IV_BYTES = 16;
+const CBC_IV_BYTES = 16;
+const GCM_NONCE_BYTES = 12;
+const GCM_TAG_BYTES = 16;
 const MAC_BYTES = 32;
 const AES_BLOCK_BYTES = 16;
 
+// OpenSSL "Salted__" ASCII header used by CryptoJS legacy format.
+const OPENSSL_SALTED = new Uint8Array([
+  0x53, 0x61, 0x6c, 0x74, 0x65, 0x64, 0x5f, 0x5f,
+]);
+const OPENSSL_SALT_BYTES = 8;
+
+const BASE64_CHARS =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_LOOKUP = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64_CHARS.length; i++) {
+  BASE64_LOOKUP[BASE64_CHARS.charCodeAt(i)] = i;
+}
 const BASE64_RE =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
+const HAS_TEXT_ENCODER = typeof TextEncoder === "function";
+const HAS_TEXT_DECODER = typeof TextDecoder === "function";
+const textEncoder = HAS_TEXT_ENCODER ? new TextEncoder() : null;
+const textDecoder = HAS_TEXT_DECODER
+  ? new TextDecoder("utf-8", { fatal: true })
+  : null;
+
 /**
  * @typedef {"text" | "object"} EncryptedStorageType
- * @typedef {"legacy" | "v2" | "v3"} EncryptedStorageFormat
+ * @typedef {"legacy" | "v2" | "v3" | "v4"} EncryptedStorageFormat
  * @typedef {{
  *   storageFormat?: EncryptedStorageFormat;
  *   iterations?: number;
@@ -74,65 +101,190 @@ function serializeValue(type, data) {
 }
 
 /**
- * Strict Base64 decoder returning null on invalid input.
+ * Pure-JS fallback UTF-8 encoder for older React Native runtimes without TextEncoder.
+ * @param {string} str
+ * @returns {Uint8Array}
+ */
+function utf8ToBytes(str) {
+  if (textEncoder) {
+    return textEncoder.encode(str);
+  }
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const low = str.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        i++;
+      }
+    } else if (cp >= 0xd800 && cp <= 0xdfff) {
+      cp = 0xfffd;
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(
+        0xe0 | (cp >> 12),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/**
+ * Strict UTF-8 decoder (throws on malformed sequences) with pure-JS fallback.
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+function bytesToUtf8Strict(bytes) {
+  if (textDecoder) {
+    return textDecoder.decode(bytes);
+  }
+  let result = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      result += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0) {
+      if (i >= bytes.length) throw new Error("Malformed UTF-8");
+      const b1 = bytes[i++];
+      if ((b1 & 0xc0) !== 0x80) throw new Error("Malformed UTF-8");
+      const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      if (cp < 0x80) throw new Error("Malformed UTF-8");
+      result += String.fromCharCode(cp);
+    } else if ((b0 & 0xf0) === 0xe0) {
+      if (i + 1 >= bytes.length) throw new Error("Malformed UTF-8");
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) {
+        throw new Error("Malformed UTF-8");
+      }
+      const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+      if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) {
+        throw new Error("Malformed UTF-8");
+      }
+      result += String.fromCharCode(cp);
+    } else if ((b0 & 0xf8) === 0xf0) {
+      if (i + 2 >= bytes.length) throw new Error("Malformed UTF-8");
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      if (
+        (b1 & 0xc0) !== 0x80 ||
+        (b2 & 0xc0) !== 0x80 ||
+        (b3 & 0xc0) !== 0x80
+      ) {
+        throw new Error("Malformed UTF-8");
+      }
+      const cp =
+        ((b0 & 0x07) << 18) |
+        ((b1 & 0x3f) << 12) |
+        ((b2 & 0x3f) << 6) |
+        (b3 & 0x3f);
+      if (cp < 0x10000 || cp > 0x10ffff) throw new Error("Malformed UTF-8");
+      const shifted = cp - 0x10000;
+      result += String.fromCharCode(
+        0xd800 + (shifted >> 10),
+        0xdc00 + (shifted & 0x3ff)
+      );
+    } else {
+      throw new Error("Malformed UTF-8");
+    }
+  }
+  return result;
+}
+
+/**
+ * Pure-JS Base64 encoder (independent of global btoa/Buffer for Hermes/JSC).
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+function bytesToBase64(bytes) {
+  let out = "";
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < len;
+    const has2 = i + 2 < len;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    out += BASE64_CHARS[b0 >> 2];
+    out += BASE64_CHARS[((b0 & 0x03) << 4) | (b1 >> 4)];
+    out += has1 ? BASE64_CHARS[((b1 & 0x0f) << 2) | (b2 >> 6)] : "=";
+    out += has2 ? BASE64_CHARS[b2 & 0x3f] : "=";
+  }
+  return out;
+}
+
+/**
+ * Strict pure-JS Base64 decoder returning null on invalid input.
  * @param {unknown} value
- * @returns {CryptoJS.lib.WordArray | null}
+ * @returns {Uint8Array | null}
  */
 function parseBase64Strict(value) {
   if (typeof value !== "string" || value.length === 0 || !BASE64_RE.test(value)) {
     return null;
   }
-  try {
-    return CryptoJS.enc.Base64.parse(value);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Concatenate WordArrays at byte precision without mutating inputs or
- * round-tripping through hex strings.
- * @param {...CryptoJS.lib.WordArray} arrays
- * @returns {CryptoJS.lib.WordArray}
- */
-function concatWordArrays(...arrays) {
-  let totalBytes = 0;
-  for (let idx = 0; idx < arrays.length; idx++) {
-    totalBytes += arrays[idx].sigBytes;
-  }
-  const words = new Array(Math.ceil(totalBytes / 4)).fill(0);
-  let offset = 0;
-  for (let idx = 0; idx < arrays.length; idx++) {
-    const wa = arrays[idx];
-    const src = wa.words;
-    const len = wa.sigBytes;
-    for (let i = 0; i < len; i++) {
-      const byte = (src[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
-      words[offset >>> 2] |= byte << (24 - (offset % 4) * 8);
-      offset++;
+  const len = value.length;
+  const pad = value[len - 1] === "=" ? (value[len - 2] === "=" ? 2 : 1) : 0;
+  const out = new Uint8Array((len * 3) / 4 - pad);
+  let outIdx = 0;
+  for (let i = 0; i < len; i += 4) {
+    const c0 = value.charCodeAt(i);
+    const c1 = value.charCodeAt(i + 1);
+    const c2 = value.charCodeAt(i + 2);
+    const c3 = value.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? BASE64_LOOKUP[c0] : -1;
+    const v1 = c1 < 128 ? BASE64_LOOKUP[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? BASE64_LOOKUP[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? BASE64_LOOKUP[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+      return null;
     }
+    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out[outIdx++] = (triple >> 16) & 0xff;
+    if (c2 !== 61) out[outIdx++] = (triple >> 8) & 0xff;
+    if (c3 !== 61) out[outIdx++] = triple & 0xff;
   }
-  return CryptoJS.lib.WordArray.create(words, totalBytes);
+  return out;
 }
 
 /**
- * Constant-time comparison for WordArray digests without string allocations.
- * @param {CryptoJS.lib.WordArray} a
- * @param {CryptoJS.lib.WordArray} b
- * @returns {boolean}
+ * OpenSSL EVP_BytesToKey (MD5) matching CryptoJS legacy password-based AES-256-CBC.
+ * @param {Uint8Array} passwordBytes
+ * @param {Uint8Array} salt
+ * @returns {{ key: Uint8Array; iv: Uint8Array }}
  */
-function macTimingSafeEqual(a, b) {
-  if (!a || !b || a.sigBytes !== b.sigBytes) {
-    return false;
+function evpBytesToKey(passwordBytes, salt) {
+  const keyLen = 32;
+  const ivLen = CBC_IV_BYTES;
+  const totalLen = keyLen + ivLen;
+  const derived = new Uint8Array(totalLen);
+  let offset = 0;
+  let prev = new Uint8Array(0);
+  while (offset < totalLen) {
+    prev = md5(concatBytes(prev, passwordBytes, salt));
+    const take = Math.min(prev.length, totalLen - offset);
+    derived.set(prev.subarray(0, take), offset);
+    offset += take;
   }
-  const len = a.sigBytes;
-  let diff = 0;
-  for (let i = 0; i < len; i++) {
-    const ab = (a.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
-    const bb = (b.words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
-    diff |= ab ^ bb;
-  }
-  return diff === 0;
+  return {
+    key: derived.subarray(0, keyLen),
+    iv: derived.subarray(keyLen, totalLen),
+  };
 }
 
 /**
@@ -164,14 +316,13 @@ function parseEnvelope(stored, prefix) {
   if (typeof stored !== "string" || !stored.startsWith(prefix)) {
     return null;
   }
-  const decodedWA = parseBase64Strict(stored.slice(prefix.length));
-  if (!decodedWA) {
+  const bytes = parseBase64Strict(stored.slice(prefix.length));
+  if (!bytes) {
     return null;
   }
   let payload;
   try {
-    const json = decodedWA.toString(CryptoJS.enc.Utf8);
-    payload = JSON.parse(json);
+    payload = JSON.parse(bytesToUtf8Strict(bytes));
   } catch {
     return null;
   }
@@ -190,26 +341,27 @@ function resolveWriteOptions(options, fallbackFormat = "legacy") {
   if (options !== undefined && (options === null || typeof options !== "object")) {
     throw new TypeError("options must be an object when provided.");
   }
-  const hasV3OnlyOption =
+  const hasKdfOrTtlOption =
     options?.ttlMs !== undefined || options?.iterations !== undefined;
   const format =
     options?.storageFormat !== undefined
       ? options.storageFormat
-      : hasV3OnlyOption
-        ? "v3"
+      : hasKdfOrTtlOption
+        ? "v4"
         : fallbackFormat;
 
   if (!VALID_FORMATS.has(format)) {
     throw new TypeError(
-      `Invalid storageFormat "${String(format)}". Expected "legacy", "v2", or "v3".`
+      `Invalid storageFormat "${String(format)}". Expected "legacy", "v2", "v3", or "v4".`
     );
   }
 
+  const supportsKdfAndTtl = format === "v3" || format === "v4";
   let iterations = DEFAULT_ITERATIONS;
   if (options?.iterations !== undefined) {
-    if (format !== "v3") {
+    if (!supportsKdfAndTtl) {
       throw new TypeError(
-        'options.iterations is only supported with storageFormat: "v3".'
+        'options.iterations is only supported with storageFormat: "v3" or "v4".'
       );
     }
     const valid = validateIterations(options.iterations, false);
@@ -223,9 +375,9 @@ function resolveWriteOptions(options, fallbackFormat = "legacy") {
 
   let ttlMs;
   if (options?.ttlMs !== undefined) {
-    if (format !== "v3") {
+    if (!supportsKdfAndTtl) {
       throw new TypeError(
-        'options.ttlMs is only supported with storageFormat: "v3".'
+        'options.ttlMs is only supported with storageFormat: "v3" or "v4".'
       );
     }
     if (
@@ -241,204 +393,28 @@ function resolveWriteOptions(options, fallbackFormat = "legacy") {
   return { format, iterations, ttlMs };
 }
 
-/**
- * @param {number} iterations
- * @param {CryptoJS.lib.WordArray} salt
- * @param {CryptoJS.lib.WordArray} iv
- * @param {CryptoJS.lib.WordArray} ct
- * @returns {CryptoJS.lib.WordArray}
- */
 function buildV3MacInput(iterations, salt, iv, ct) {
-  const header = CryptoJS.enc.Utf8.parse(`${V3_PREFIX}${iterations}$`);
-  return concatWordArrays(header, salt, iv, ct);
+  const header = utf8ToBytes(`${V3_PREFIX}${iterations}$`);
+  return concatBytes(header, salt, iv, ct);
 }
 
-/**
- * @param {string} plaintext
- * @param {string} password
- * @returns {string}
- */
-function encryptV2Plaintext(plaintext, password) {
-  const salt = CryptoJS.lib.WordArray.random(SALT_BYTES);
-  const iv = CryptoJS.lib.WordArray.random(IV_BYTES);
-  const key = CryptoJS.PBKDF2(password, salt, {
-    keySize: 256 / 32,
-    iterations: DEFAULT_ITERATIONS,
-    hasher: CryptoJS.algo.SHA256,
-  });
-  const encrypted = CryptoJS.AES.encrypt(plaintext, key, {
-    iv,
-    mode: CryptoJS.mode.CBC,
-    padding: CryptoJS.pad.Pkcs7,
-  });
-  const ct = encrypted.ciphertext;
-  const mac = CryptoJS.HmacSHA256(concatWordArrays(iv, ct), key);
-  const payload = {
-    salt: CryptoJS.enc.Base64.stringify(salt),
-    iv: CryptoJS.enc.Base64.stringify(iv),
-    ct: CryptoJS.enc.Base64.stringify(ct),
-    mac: CryptoJS.enc.Base64.stringify(mac),
-    i: DEFAULT_ITERATIONS,
-  };
-  return (
-    V2_PREFIX +
-    CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(payload)))
-  );
+function buildV4Aad(iterations, salt, nonce) {
+  const header = utf8ToBytes(`${V4_PREFIX}${iterations}$`);
+  return concatBytes(header, salt, nonce);
 }
 
-/**
- * @param {string} stored
- * @param {string} password
- * @returns {{ ok: boolean; value: string | null; expired: boolean }}
- */
-function decryptV2ToResult(stored, password) {
-  const payload = parseEnvelope(stored, V2_PREFIX);
-  if (!payload) {
-    return { ok: false, value: null, expired: false };
-  }
-  const { salt, iv, ct, mac, i } = payload;
-  const iterations = validateIterations(i, true);
-  if (iterations === null) {
-    return { ok: false, value: null, expired: false };
-  }
-  // Validate envelope fields and byte lengths before running expensive PBKDF2.
-  const saltWA = parseBase64Strict(salt);
-  const ivWA = parseBase64Strict(iv);
-  const ctWA = parseBase64Strict(ct);
-  const macExpected = parseBase64Strict(mac);
-  if (
-    !saltWA ||
-    saltWA.sigBytes !== SALT_BYTES ||
-    !ivWA ||
-    ivWA.sigBytes !== IV_BYTES ||
-    !macExpected ||
-    macExpected.sigBytes !== MAC_BYTES ||
-    !ctWA ||
-    ctWA.sigBytes <= 0 ||
-    ctWA.sigBytes % AES_BLOCK_BYTES !== 0
-  ) {
-    return { ok: false, value: null, expired: false };
-  }
-  const key = CryptoJS.PBKDF2(password, saltWA, {
-    keySize: 256 / 32,
-    iterations,
-    hasher: CryptoJS.algo.SHA256,
-  });
-  const macComputed = CryptoJS.HmacSHA256(concatWordArrays(ivWA, ctWA), key);
-  if (!macTimingSafeEqual(macComputed, macExpected)) {
-    return { ok: false, value: null, expired: false };
-  }
-  try {
-    const cipherParams = CryptoJS.lib.CipherParams.create({ ciphertext: ctWA });
-    const decrypted = CryptoJS.AES.decrypt(cipherParams, key, {
-      iv: ivWA,
-      mode: CryptoJS.mode.CBC,
-      padding: CryptoJS.pad.Pkcs7,
-    });
-    return { ok: true, value: decrypted.toString(CryptoJS.enc.Utf8), expired: false };
-  } catch {
-    return { ok: false, value: null, expired: false };
-  }
+function encodeInnerPayload(plaintext, ttlMs) {
+  const inner =
+    ttlMs !== undefined
+      ? { p: plaintext, e: Date.now() + ttlMs }
+      : { p: plaintext };
+  return utf8ToBytes(JSON.stringify(inner));
 }
 
-/**
- * Encrypt using v3 format: single 512-bit PBKDF2-SHA256 split into separate
- * 256-bit AES and HMAC keys, authenticating header + iterations + salt + IV + ct,
- * with optional encrypted TTL expiration.
- * @param {string} plaintext
- * @param {string} password
- * @param {number} iterations
- * @param {number | undefined} ttlMs
- * @returns {string}
- */
-function encryptV3Plaintext(plaintext, password, iterations, ttlMs) {
-  const inner = ttlMs !== undefined ? { p: plaintext, e: Date.now() + ttlMs } : { p: plaintext };
-  const salt = CryptoJS.lib.WordArray.random(SALT_BYTES);
-  const iv = CryptoJS.lib.WordArray.random(IV_BYTES);
-  const derived = CryptoJS.PBKDF2(password, salt, {
-    keySize: 512 / 32,
-    iterations,
-    hasher: CryptoJS.algo.SHA256,
-  });
-  const encKey = CryptoJS.lib.WordArray.create(derived.words.slice(0, 8), 32);
-  const macKey = CryptoJS.lib.WordArray.create(derived.words.slice(8, 16), 32);
-  const encrypted = CryptoJS.AES.encrypt(JSON.stringify(inner), encKey, {
-    iv,
-    mode: CryptoJS.mode.CBC,
-    padding: CryptoJS.pad.Pkcs7,
-  });
-  const ct = encrypted.ciphertext;
-  const mac = CryptoJS.HmacSHA256(buildV3MacInput(iterations, salt, iv, ct), macKey);
-  const envelope = {
-    v: 3,
-    s: CryptoJS.enc.Base64.stringify(salt),
-    iv: CryptoJS.enc.Base64.stringify(iv),
-    ct: CryptoJS.enc.Base64.stringify(ct),
-    m: CryptoJS.enc.Base64.stringify(mac),
-    i: iterations,
-  };
-  return (
-    V3_PREFIX +
-    CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(JSON.stringify(envelope)))
-  );
-}
-
-/**
- * @param {string} stored
- * @param {string} password
- * @returns {{ ok: boolean; value: string | null; expired: boolean }}
- */
-function decryptV3ToResult(stored, password) {
-  const envelope = parseEnvelope(stored, V3_PREFIX);
-  if (!envelope || envelope.v !== 3) {
-    return { ok: false, value: null, expired: false };
-  }
-  const { s, iv, ct, m, i } = envelope;
-  const iterations = validateIterations(i, false);
-  if (iterations === null) {
-    return { ok: false, value: null, expired: false };
-  }
-  // Validate envelope fields and byte lengths before running expensive PBKDF2.
-  const saltWA = parseBase64Strict(s);
-  const ivWA = parseBase64Strict(iv);
-  const ctWA = parseBase64Strict(ct);
-  const macExpected = parseBase64Strict(m);
-  if (
-    !saltWA ||
-    saltWA.sigBytes !== SALT_BYTES ||
-    !ivWA ||
-    ivWA.sigBytes !== IV_BYTES ||
-    !macExpected ||
-    macExpected.sigBytes !== MAC_BYTES ||
-    !ctWA ||
-    ctWA.sigBytes <= 0 ||
-    ctWA.sigBytes % AES_BLOCK_BYTES !== 0
-  ) {
-    return { ok: false, value: null, expired: false };
-  }
-  const derived = CryptoJS.PBKDF2(password, saltWA, {
-    keySize: 512 / 32,
-    iterations,
-    hasher: CryptoJS.algo.SHA256,
-  });
-  const encKey = CryptoJS.lib.WordArray.create(derived.words.slice(0, 8), 32);
-  const macKey = CryptoJS.lib.WordArray.create(derived.words.slice(8, 16), 32);
-  const macComputed = CryptoJS.HmacSHA256(
-    buildV3MacInput(iterations, saltWA, ivWA, ctWA),
-    macKey
-  );
-  if (!macTimingSafeEqual(macComputed, macExpected)) {
-    return { ok: false, value: null, expired: false };
-  }
+function parseInnerPayload(plainBytes) {
   let inner;
   try {
-    const cipherParams = CryptoJS.lib.CipherParams.create({ ciphertext: ctWA });
-    const decrypted = CryptoJS.AES.decrypt(cipherParams, encKey, {
-      iv: ivWA,
-      mode: CryptoJS.mode.CBC,
-      padding: CryptoJS.pad.Pkcs7,
-    });
-    inner = JSON.parse(decrypted.toString(CryptoJS.enc.Utf8));
+    inner = JSON.parse(bytesToUtf8Strict(plainBytes));
   } catch {
     return { ok: false, value: null, expired: false };
   }
@@ -456,6 +432,234 @@ function decryptV3ToResult(stored, password) {
   return { ok: true, value: inner.p, expired: false };
 }
 
+function encryptLegacyPlaintext(plaintext, password) {
+  const salt = randomBytes(OPENSSL_SALT_BYTES);
+  const { key, iv } = evpBytesToKey(utf8ToBytes(password), salt);
+  const ct = cbc(key, iv).encrypt(utf8ToBytes(plaintext));
+  return bytesToBase64(concatBytes(OPENSSL_SALTED, salt, ct));
+}
+
+function decryptLegacyToResult(data, password) {
+  const raw = parseBase64Strict(data);
+  if (
+    !raw ||
+    raw.length <= OPENSSL_SALTED.length + OPENSSL_SALT_BYTES ||
+    !equalBytes(raw.subarray(0, OPENSSL_SALTED.length), OPENSSL_SALTED)
+  ) {
+    return { ok: false, value: null, expired: false };
+  }
+  const salt = raw.subarray(
+    OPENSSL_SALTED.length,
+    OPENSSL_SALTED.length + OPENSSL_SALT_BYTES
+  );
+  const ct = raw.subarray(OPENSSL_SALTED.length + OPENSSL_SALT_BYTES);
+  if (ct.length === 0 || ct.length % AES_BLOCK_BYTES !== 0) {
+    return { ok: false, value: null, expired: false };
+  }
+  try {
+    const { key, iv } = evpBytesToKey(utf8ToBytes(password), salt);
+    const plainBytes = cbc(key, iv).decrypt(ct);
+    return { ok: true, value: bytesToUtf8Strict(plainBytes), expired: false };
+  } catch {
+    return { ok: false, value: null, expired: false };
+  }
+}
+
+function encryptV2Plaintext(plaintext, password) {
+  const salt = randomBytes(SALT_BYTES);
+  const iv = randomBytes(CBC_IV_BYTES);
+  const key = pbkdf2(sha256, utf8ToBytes(password), salt, {
+    c: DEFAULT_ITERATIONS,
+    dkLen: 32,
+  });
+  const ct = cbc(key, iv).encrypt(utf8ToBytes(plaintext));
+  const mac = hmac(sha256, key, concatBytes(iv, ct));
+  const payload = {
+    salt: bytesToBase64(salt),
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(ct),
+    mac: bytesToBase64(mac),
+    i: DEFAULT_ITERATIONS,
+  };
+  return V2_PREFIX + bytesToBase64(utf8ToBytes(JSON.stringify(payload)));
+}
+
+function decryptV2ToResult(stored, password) {
+  const payload = parseEnvelope(stored, V2_PREFIX);
+  if (!payload) {
+    return { ok: false, value: null, expired: false };
+  }
+  const { salt, iv, ct, mac, i } = payload;
+  const iterations = validateIterations(i, true);
+  if (iterations === null) {
+    return { ok: false, value: null, expired: false };
+  }
+  // Validate fields and byte lengths before running expensive PBKDF2.
+  const saltBytes = parseBase64Strict(salt);
+  const ivBytes = parseBase64Strict(iv);
+  const ctBytes = parseBase64Strict(ct);
+  const macExpected = parseBase64Strict(mac);
+  if (
+    !saltBytes ||
+    saltBytes.length !== SALT_BYTES ||
+    !ivBytes ||
+    ivBytes.length !== CBC_IV_BYTES ||
+    !macExpected ||
+    macExpected.length !== MAC_BYTES ||
+    !ctBytes ||
+    ctBytes.length === 0 ||
+    ctBytes.length % AES_BLOCK_BYTES !== 0
+  ) {
+    return { ok: false, value: null, expired: false };
+  }
+  const key = pbkdf2(sha256, utf8ToBytes(password), saltBytes, {
+    c: iterations,
+    dkLen: 32,
+  });
+  const macComputed = hmac(sha256, key, concatBytes(ivBytes, ctBytes));
+  if (!equalBytes(macComputed, macExpected)) {
+    return { ok: false, value: null, expired: false };
+  }
+  try {
+    const plainBytes = cbc(key, ivBytes).decrypt(ctBytes);
+    return { ok: true, value: bytesToUtf8Strict(plainBytes), expired: false };
+  } catch {
+    return { ok: false, value: null, expired: false };
+  }
+}
+
+function encryptV3Plaintext(plaintext, password, iterations, ttlMs) {
+  const salt = randomBytes(SALT_BYTES);
+  const iv = randomBytes(CBC_IV_BYTES);
+  const derived = pbkdf2(sha256, utf8ToBytes(password), salt, {
+    c: iterations,
+    dkLen: 64,
+  });
+  const encKey = derived.subarray(0, 32);
+  const macKey = derived.subarray(32, 64);
+  const ct = cbc(encKey, iv).encrypt(encodeInnerPayload(plaintext, ttlMs));
+  const mac = hmac(sha256, macKey, buildV3MacInput(iterations, salt, iv, ct));
+  const envelope = {
+    v: 3,
+    s: bytesToBase64(salt),
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(ct),
+    m: bytesToBase64(mac),
+    i: iterations,
+  };
+  return V3_PREFIX + bytesToBase64(utf8ToBytes(JSON.stringify(envelope)));
+}
+
+function decryptV3ToResult(stored, password) {
+  const envelope = parseEnvelope(stored, V3_PREFIX);
+  if (!envelope || envelope.v !== 3) {
+    return { ok: false, value: null, expired: false };
+  }
+  const { s, iv, ct, m, i } = envelope;
+  const iterations = validateIterations(i, false);
+  if (iterations === null) {
+    return { ok: false, value: null, expired: false };
+  }
+  // Validate fields and byte lengths before running expensive PBKDF2.
+  const saltBytes = parseBase64Strict(s);
+  const ivBytes = parseBase64Strict(iv);
+  const ctBytes = parseBase64Strict(ct);
+  const macExpected = parseBase64Strict(m);
+  if (
+    !saltBytes ||
+    saltBytes.length !== SALT_BYTES ||
+    !ivBytes ||
+    ivBytes.length !== CBC_IV_BYTES ||
+    !macExpected ||
+    macExpected.length !== MAC_BYTES ||
+    !ctBytes ||
+    ctBytes.length === 0 ||
+    ctBytes.length % AES_BLOCK_BYTES !== 0
+  ) {
+    return { ok: false, value: null, expired: false };
+  }
+  const derived = pbkdf2(sha256, utf8ToBytes(password), saltBytes, {
+    c: iterations,
+    dkLen: 64,
+  });
+  const encKey = derived.subarray(0, 32);
+  const macKey = derived.subarray(32, 64);
+  const macComputed = hmac(
+    sha256,
+    macKey,
+    buildV3MacInput(iterations, saltBytes, ivBytes, ctBytes)
+  );
+  if (!equalBytes(macComputed, macExpected)) {
+    return { ok: false, value: null, expired: false };
+  }
+  try {
+    const plainBytes = cbc(encKey, ivBytes).decrypt(ctBytes);
+    return parseInnerPayload(plainBytes);
+  } catch {
+    return { ok: false, value: null, expired: false };
+  }
+}
+
+/**
+ * Encrypt using v4 format: PBKDF2-SHA256 + AES-256-GCM AEAD with
+ * authenticated header (version, iterations, salt, nonce) and optional TTL.
+ */
+function encryptV4Plaintext(plaintext, password, iterations, ttlMs) {
+  const salt = randomBytes(SALT_BYTES);
+  const nonce = randomBytes(GCM_NONCE_BYTES);
+  const key = pbkdf2(sha256, utf8ToBytes(password), salt, {
+    c: iterations,
+    dkLen: 32,
+  });
+  const aad = buildV4Aad(iterations, salt, nonce);
+  const ct = gcm(key, nonce, aad).encrypt(encodeInnerPayload(plaintext, ttlMs));
+  const envelope = {
+    v: 4,
+    s: bytesToBase64(salt),
+    n: bytesToBase64(nonce),
+    ct: bytesToBase64(ct),
+    i: iterations,
+  };
+  return V4_PREFIX + bytesToBase64(utf8ToBytes(JSON.stringify(envelope)));
+}
+
+function decryptV4ToResult(stored, password) {
+  const envelope = parseEnvelope(stored, V4_PREFIX);
+  if (!envelope || envelope.v !== 4) {
+    return { ok: false, value: null, expired: false };
+  }
+  const { s, n, ct, i } = envelope;
+  const iterations = validateIterations(i, false);
+  if (iterations === null) {
+    return { ok: false, value: null, expired: false };
+  }
+  // Validate fields and byte lengths before running expensive PBKDF2.
+  const saltBytes = parseBase64Strict(s);
+  const nonceBytes = parseBase64Strict(n);
+  const ctBytes = parseBase64Strict(ct);
+  if (
+    !saltBytes ||
+    saltBytes.length !== SALT_BYTES ||
+    !nonceBytes ||
+    nonceBytes.length !== GCM_NONCE_BYTES ||
+    !ctBytes ||
+    ctBytes.length < GCM_TAG_BYTES
+  ) {
+    return { ok: false, value: null, expired: false };
+  }
+  const key = pbkdf2(sha256, utf8ToBytes(password), saltBytes, {
+    c: iterations,
+    dkLen: 32,
+  });
+  try {
+    const aad = buildV4Aad(iterations, saltBytes, nonceBytes);
+    const plainBytes = gcm(key, nonceBytes, aad).decrypt(ctBytes);
+    return parseInnerPayload(plainBytes);
+  } catch {
+    return { ok: false, value: null, expired: false };
+  }
+}
+
 /**
  * @param {unknown} data
  * @returns {EncryptedStorageFormat | null}
@@ -463,6 +667,9 @@ function decryptV3ToResult(stored, password) {
 function detectFormat(data) {
   if (typeof data !== "string") {
     return null;
+  }
+  if (data.startsWith(V4_PREFIX)) {
+    return "v4";
   }
   if (data.startsWith(V3_PREFIX)) {
     return "v3";
@@ -473,51 +680,37 @@ function detectFormat(data) {
   return "legacy";
 }
 
-/**
- * @param {string} data
- * @param {string} encKey
- * @returns {{ ok: boolean; value: string | null; expired: boolean }}
- */
 function decryptStoredToResult(data, encKey) {
+  if (data.startsWith(V4_PREFIX)) {
+    return decryptV4ToResult(data, encKey);
+  }
   if (data.startsWith(V3_PREFIX)) {
     return decryptV3ToResult(data, encKey);
   }
   if (data.startsWith(V2_PREFIX)) {
     return decryptV2ToResult(data, encKey);
   }
-  try {
-    const bytes = CryptoJS.AES.decrypt(data, encKey);
-    return { ok: true, value: bytes.toString(CryptoJS.enc.Utf8), expired: false };
-  } catch {
-    return { ok: false, value: null, expired: false };
-  }
+  return decryptLegacyToResult(data, encKey);
 }
 
-/**
- * @param {EncryptedStorageType} type
- * @param {unknown} data
- * @param {string} encKey
- * @param {EncryptedStorageSetOptions | undefined} options
- * @param {EncryptedStorageFormat} [fallbackFormat]
- * @returns {string}
- */
 function encryptValue(type, data, encKey, options, fallbackFormat = "legacy") {
-  const { format, iterations, ttlMs } = resolveWriteOptions(options, fallbackFormat);
+  const { format, iterations, ttlMs } = resolveWriteOptions(
+    options,
+    fallbackFormat
+  );
   const plaintext = serializeValue(type, data);
+  if (format === "v4") {
+    return encryptV4Plaintext(plaintext, encKey, iterations, ttlMs);
+  }
   if (format === "v3") {
     return encryptV3Plaintext(plaintext, encKey, iterations, ttlMs);
   }
   if (format === "v2") {
     return encryptV2Plaintext(plaintext, encKey);
   }
-  return CryptoJS.AES.encrypt(plaintext, encKey).toString();
+  return encryptLegacyPlaintext(plaintext, encKey);
 }
 
-/**
- * @param {EncryptedStorageType} type
- * @param {{ ok: boolean; value: string | null; expired: boolean }} result
- * @returns {string | unknown | null}
- */
 function decodeTypedResult(type, result) {
   if (!result.ok) {
     return null;
@@ -623,8 +816,8 @@ export const Set_Encrypted_AsyncStorage = async (
 };
 
 /**
- * Reads and decrypts a value from AsyncStorage (auto-detects legacy, v2, and v3).
- * Automatically removes expired v3 entries and returns null.
+ * Reads and decrypts a value from AsyncStorage (auto-detects legacy, v2, v3, and v4).
+ * Automatically removes expired v3/v4 entries and returns null.
  * @param {EncryptedStorageType} type
  * @param {string} key
  * @param {string} encryptionKey
@@ -739,7 +932,7 @@ export const Set_Multiple_Encrypted_AsyncStorage = async (
 
 /**
  * Reads and decrypts multiple entries in a single batched AsyncStorage read.
- * Expired v3 entries are removed in one batched remove call and mapped to null.
+ * Expired v3/v4 entries are removed in one batched remove call and mapped to null.
  * @param {EncryptedStorageGetEntry[]} entries
  * @param {string} encryptionKey
  * @returns {Promise<Record<string, string | unknown | null | undefined>>}
@@ -825,7 +1018,7 @@ export const Remove_Multiple_Encrypted_AsyncStorage = async (keys) => {
 };
 
 /**
- * Migrates an existing stored value to a newer format (defaults to "v3").
+ * Migrates an existing stored value to a newer format (defaults to "v4" AES-256-GCM).
  * Returns true if the key exists and is now stored in the target format,
  * or false if missing, expired, corrupt, or unreadable with the provided key.
  * @param {EncryptedStorageType} type
@@ -845,7 +1038,7 @@ export const Migrate_Encrypted_AsyncStorage = async (
   }
   const keyStr = normalizeKey(key);
   const encKey = normalizeEncryptionKey(encryptionKey);
-  const resolved = resolveWriteOptions(options, "v3");
+  const resolved = resolveWriteOptions(options, "v4");
   const raw = await AsyncStorage.getItem(keyStr);
   if (raw === null || typeof raw !== "string") {
     return false;
@@ -874,9 +1067,10 @@ export const Migrate_Encrypted_AsyncStorage = async (
       return false;
     }
   }
+  const supportsKdfAndTtl = resolved.format === "v3" || resolved.format === "v4";
   const migrated = encryptValue(type, parsedData, encKey, {
     storageFormat: resolved.format,
-    ...(resolved.format === "v3" ? { iterations: resolved.iterations } : {}),
+    ...(supportsKdfAndTtl ? { iterations: resolved.iterations } : {}),
     ...(resolved.ttlMs !== undefined ? { ttlMs: resolved.ttlMs } : {}),
   });
   await AsyncStorage.setItem(keyStr, migrated);
@@ -886,7 +1080,7 @@ export const Migrate_Encrypted_AsyncStorage = async (
 /**
  * Re-encrypts an existing value under a new encryption key.
  * Preserves the current storage format unless `options.storageFormat` is set
- * (or `options.ttlMs` / `options.iterations` triggers "v3").
+ * (or `options.ttlMs` / `options.iterations` triggers "v4").
  * Returns false without overwriting if the key is missing, expired, or fails decryption.
  * @param {EncryptedStorageType} type
  * @param {string} key
@@ -912,7 +1106,7 @@ export const Rotate_Encrypted_AsyncStorage_Key = async (
   if (raw === null || typeof raw !== "string") {
     return false;
   }
-  const currentFormat = detectFormat(raw) || "v3";
+  const currentFormat = detectFormat(raw) || "v4";
   const resolved = resolveWriteOptions(options, currentFormat);
   const result = decryptStoredToResult(raw, oldKey);
   if (result.expired) {
@@ -930,9 +1124,10 @@ export const Rotate_Encrypted_AsyncStorage_Key = async (
       return false;
     }
   }
+  const supportsKdfAndTtl = resolved.format === "v3" || resolved.format === "v4";
   const reencrypted = encryptValue(type, parsedData, newKey, {
     storageFormat: resolved.format,
-    ...(resolved.format === "v3" ? { iterations: resolved.iterations } : {}),
+    ...(supportsKdfAndTtl ? { iterations: resolved.iterations } : {}),
     ...(resolved.ttlMs !== undefined ? { ttlMs: resolved.ttlMs } : {}),
   });
   await AsyncStorage.setItem(keyStr, reencrypted);

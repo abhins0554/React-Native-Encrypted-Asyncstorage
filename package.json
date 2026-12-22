@@ -1,7 +1,8 @@
 {
   "name": "react-native-encrypted-asyncstorage",
-  "version": "2.5.0",
-  "description": "Encrypted AsyncStorage for React Native — AES-256-CBC, PBKDF2-SHA256, and HMAC-SHA256 (Encrypt-then-MAC) with TTL expiration, key rotation, batch operations, and TypeScript support.",
+  "version": "2.6.0",
+  "description": "Zero-native, audited AES-256-GCM encrypted AsyncStorage for React Native & Expo — PBKDF2-SHA256, TTL expiration, key rotation, batch ops, Zustand/Redux Persist ready, and full TypeScript support.",
+  "sideEffects": false,
   "main": "index.js",
   "types": "index.d.ts",
   "files": [
@@ -31,17 +32,21 @@
     "encryption",
     "aes",
     "aes-256",
+    "aes-256-gcm",
     "pbkdf2",
     "hmac",
     "hmac-sha256",
     "encrypt-then-mac",
     "key-rotation",
     "ttl",
+    "zustand",
     "redux",
     "redux-persist",
+    "tanstack-query",
     "typescript",
     "expo",
-    "crypto-js",
+    "expo-go",
+    "noble-ciphers",
     "android",
     "ios"
   ],
@@ -52,8 +57,9 @@
     "react-native": ">=0.60.0"
   },
   "dependencies": {
-    "@react-native-async-storage/async-storage": "^3.2.1",
-    "crypto-js": "^4.2.0"
+    "@noble/ciphers": "^2.5.0",
+    "@noble/hashes": "^2.5.1",
+    "@react-native-async-storage/async-storage": ">=1.17.0"
   },
   "devDependencies": {
     "@babel/core": "^7.29.21",

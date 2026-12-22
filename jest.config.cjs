@@ -4,6 +4,7 @@ module.exports = {
   transform: {
     "^.+\\.js$": "babel-jest",
   },
+  transformIgnorePatterns: ["/node_modules/(?!(@noble)/)"],
   moduleNameMapper: {
     "^@react-native-async-storage/async-storage$":
       "<rootDir>/test/mocks/async-storage.js",

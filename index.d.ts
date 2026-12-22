@@ -2,17 +2,18 @@ export type EncryptedStorageType = "text" | "object";
 
 /**
  * Storage encryption envelope format:
- * - `"v3"` (recommended): PBKDF2-SHA256 (512-bit derived key split into separate AES & HMAC keys), AES-256-CBC, HMAC-SHA256 over version/iterations/salt/IV/ciphertext, optional encrypted TTL.
+ * - `"v4"` (recommended): PBKDF2-SHA256 + **AES-256-GCM** AEAD with authenticated header (version, iterations, salt, nonce) and optional encrypted TTL.
+ * - `"v3"`: PBKDF2-SHA256 (512-bit derived key split into separate AES & HMAC keys), AES-256-CBC, HMAC-SHA256 over version/iterations/salt/IV/ciphertext, optional encrypted TTL.
  * - `"v2"`: PBKDF2-SHA256 (100k iterations), AES-256-CBC, HMAC-SHA256 over IV + ciphertext.
- * - `"legacy"` (default for backward compatibility): original CryptoJS OpenSSL-style AES passphrase format.
+ * - `"legacy"` (default for backward compatibility): original OpenSSL-style AES-256-CBC passphrase format.
  */
-export type EncryptedStorageFormat = "legacy" | "v2" | "v3";
+export type EncryptedStorageFormat = "legacy" | "v2" | "v3" | "v4";
 
 export type EncryptedStorageSetOptions = {
   storageFormat?: EncryptedStorageFormat;
-  /** PBKDF2 iteration count for `"v3"` (integer between 10,000 and 1,000,000). Defaults to 100,000. */
+  /** PBKDF2 iteration count for `"v3"` / `"v4"` (integer between 10,000 and 1,000,000). Defaults to 100,000. */
   iterations?: number;
-  /** Optional time-to-live in milliseconds for `"v3"`. Expired entries are removed and return `null` on read. */
+  /** Optional time-to-live in milliseconds for `"v3"` / `"v4"`. Expired entries are removed and return `null` on read. */
   ttlMs?: number;
 };
 
